@@ -1,13 +1,23 @@
 import express from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import OpenAI from "openai";
+import { InferenceClient } from "@huggingface/inference";
 
 dotenv.config();
 
 const app = express();
+const PORT = 999;
+
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
+const client = new InferenceClient(process.env.HF_TOKEN);
+
+/* ---------------- IMAGE CAPTION ---------------- */
 app.post("/caption", async (req, res) => {
   const { image } = req.body;
 
@@ -25,10 +35,7 @@ app.post("/caption", async (req, res) => {
             role: "user",
             content: [
               { type: "input_text", text: "Describe this image briefly." },
-              {
-                type: "input_image",
-                image_url: image,
-              },
+              { type: "input_image", image_url: image },
             ],
           },
         ],
@@ -36,33 +43,21 @@ app.post("/caption", async (req, res) => {
     });
 
     const data = await response.json();
-
-    if (!response.ok) {
-      console.error("OPENAI RAW ERROR 👉", data);
-      return res.status(500).json({
-        error: data?.error?.message || "OpenAI request failed",
-      });
-    }
-
     const output = data.output_text || data.output?.[0]?.content?.[0]?.text;
 
     if (!output) {
-      console.error("OPENAI INVALID RESPONSE 👉", data);
-      return res.status(500).json({
-        error: "Invalid response from OpenAI",
-      });
+      return res.status(500).json({ error: "Invalid response from OpenAI" });
     }
 
     res.json({ caption: output });
   } catch (err) {
-    console.error("OPENAI CAPTION ERROR 👉", err);
+    console.error("CAPTION ERROR 👉", err);
     res.status(500).json({ error: "Image caption failed" });
   }
 });
 
+/* ---------------- INGREDIENTS ---------------- */
 app.post("/ingredients", async (req, res) => {
-  console.log("INGREDIENT REQ 👉", req.body);
-
   const { text } = req.body;
 
   try {
@@ -79,29 +74,21 @@ app.post("/ingredients", async (req, res) => {
             role: "system",
             content: [
               {
-                type: "input_text", // ✅ ЗӨВ
-                text: "You are a food expert. Given a food name or description, list common ingredients as bullet points only.",
+                type: "input_text",
+                text: "You are a food expert. List common ingredients as bullet points only.",
               },
             ],
           },
           {
             role: "user",
-            content: [
-              {
-                type: "input_text", // ✅ ЗӨВ
-                text,
-              },
-            ],
+            content: [{ type: "input_text", text }],
           },
         ],
       }),
     });
 
     const data = await response.json();
-    console.log("OPENAI INGREDIENT RES 👉", data);
-
-    const output =
-      data.output_text || data.output?.[0]?.content?.[0]?.text || "";
+    const output = data.output_text || data.output?.[0]?.content?.[0]?.text;
 
     res.json({ ingredients: output });
   } catch (err) {
@@ -110,10 +97,11 @@ app.post("/ingredients", async (req, res) => {
   }
 });
 
+/* ---------------- CHAT ---------------- */
 app.post("/chat", async (req, res) => {
-  const { messages } = req.body;
-
   try {
+    const { messages } = req.body;
+
     const response = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
       headers: {
@@ -122,39 +110,59 @@ app.post("/chat", async (req, res) => {
       },
       body: JSON.stringify({
         model: "gpt-4.1-mini",
-        input: [
-          {
-            role: "system",
-            content: [
-              {
-                type: "output_text",
-                text: "You are a helpful AI chat assistant.",
-              },
-            ],
-          },
-          ...messages.map((m) => ({
-            role: m.role === "ai" ? "assistant" : "user",
-            content: [{ type: "output_text", text: m.text }],
-          })),
-        ],
+        input: messages.map((m) => ({
+          role: m.role === "ai" ? "assistant" : "user",
+          content: m.text, // ✅ ЭНЭ ЧУХАЛ
+        })),
       }),
     });
 
     const data = await response.json();
+    console.log("OPENAI CHAT RAW 👉", JSON.stringify(data, null, 2));
 
-    const output = data.output_text || data.output?.[0]?.content?.[0]?.text;
+    const reply = data.output_text || data.output?.[0]?.content?.[0]?.text;
 
-    if (!output) {
-      return res.status(500).json({ error: "Invalid AI response" });
+    if (!reply) {
+      return res.status(500).json({ error: "AI returned no message" });
     }
 
-    res.json({ reply: output });
+    res.json({ reply });
   } catch (err) {
     console.error("CHAT ERROR 👉", err);
     res.status(500).json({ error: "Chat failed" });
   }
 });
 
-app.listen(999, () => {
-  console.log("✅ Server running on http://localhost:999");
+/* ---------------- IMAGE CREATE (TEXT → IMAGE) ---------------- */
+app.post("/image-create", async (req, res) => {
+  try {
+    const { prompt } = req.body;
+
+    if (!prompt) {
+      return res.status(400).json({ message: "Prompt is required" });
+    }
+
+    const imageBlob = await client.textToImage({
+      model: "black-forest-labs/FLUX.1-schnell",
+      inputs: prompt,
+    });
+
+    // Blob → base64
+    const buffer = Buffer.from(await imageBlob.arrayBuffer());
+    const base64 = buffer.toString("base64");
+
+    res.json({
+      image: `data:image/png;base64,${base64}`,
+    });
+  } catch (err) {
+    console.error("HF SDK IMAGE ERROR 👉", err);
+    res.status(500).json({
+      message: err?.message || "Image generation failed",
+    });
+  }
+});
+
+/* ---------------- START SERVER ---------------- */
+app.listen(PORT, () => {
+  console.log(`🚀 Server running on http://localhost:${PORT}`);
 });
